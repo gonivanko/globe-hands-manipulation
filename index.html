@@ -1,0 +1,561 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+    <meta charset="UTF-8"/>
+    <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+    <title>3D Globe — Hand Control</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            background: #000;
+            overflow: hidden;
+            font-family: system-ui, sans-serif;
+        }
+
+        #globe-canvas {
+            display: block;
+            position: fixed;
+            inset: 0;
+            width: 100vw;
+            height: 100vh;
+        }
+
+        #video-pip {
+            position: fixed;
+            bottom: 16px;
+            right: 16px;
+            width: 170px;
+            height: 106px;
+            border-radius: 10px;
+            overflow: hidden;
+            border: 1.5px solid rgba(255, 255, 255, 0.15);
+            background: #111;
+            z-index: 10;
+        }
+
+        #video-pip video {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            transform: scaleX(-1);
+            display: block;
+        }
+
+        #hand-canvas {
+            position: absolute;
+            inset: 0;
+            width: 100%;
+            height: 100%;
+            transform: scaleX(-1);
+            pointer-events: none;
+        }
+
+        #hud {
+            position: fixed;
+            bottom: 16px;
+            left: 50%;
+            transform: translateX(-50%);
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            z-index: 10;
+            background: rgba(0, 0, 0, 0.55);
+            backdrop-filter: blur(6px);
+            border: 0.5px solid rgba(255, 255, 255, 0.12);
+            border-radius: 40px;
+            padding: 7px 16px;
+        }
+
+        #status-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: #444;
+            flex-shrink: 0;
+            transition: background .3s;
+        }
+
+        #status-dot.active {
+            background: #4caf50;
+            box-shadow: 0 0 6px #4caf5088;
+        }
+
+        #status-dot.detecting {
+            background: #ff9800;
+        }
+
+        #status-text {
+            font-size: 12px;
+            color: rgba(255, 255, 255, 0.55);
+            white-space: nowrap;
+        }
+
+        #gesture-badge {
+            font-size: 12px;
+            padding: 2px 10px;
+            border-radius: 20px;
+            background: rgba(255, 255, 255, 0.08);
+            color: rgba(255, 255, 255, 0.6);
+            border: 0.5px solid rgba(255, 255, 255, 0.15);
+            min-width: 130px;
+            text-align: center;
+        }
+
+        #start-btn {
+            font-size: 12px;
+            padding: 4px 12px;
+            border-radius: 20px;
+            border: 0.5px solid rgba(255, 255, 255, 0.25);
+            background: rgba(255, 255, 255, 0.1);
+            color: #fff;
+            cursor: pointer;
+        }
+
+        #start-btn:hover {
+            background: rgba(255, 255, 255, 0.2);
+        }
+
+        #hint {
+            position: fixed;
+            top: 16px;
+            left: 50%;
+            transform: translateX(-50%);
+            color: rgba(255, 255, 255, 0.25);
+            font-size: 11px;
+            z-index: 10;
+            white-space: nowrap;
+            pointer-events: none;
+        }
+    </style>
+</head>
+<body>
+
+<canvas id="globe-canvas"></canvas>
+
+<div id="video-pip">
+    <video autoplay id="webcam" muted playsinline></video>
+    <canvas id="hand-canvas"></canvas>
+</div>
+
+<div id="hint">✋ одна рука = обертання &nbsp;·&nbsp; 🤲 дві руки (відстань) = зум &nbsp;·&nbsp; 🔄 дві руки (поворот) =
+    крен &nbsp;·&nbsp; колесо = зум
+</div>
+
+<div id="hud">
+    <div id="status-dot"></div>
+    <span id="status-text">Натисніть для увімкнення камери</span>
+    <span id="gesture-badge">— немає руки —</span>
+    <button id="start-btn">Увімкнути камеру</button>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+    (function () {
+        const canvas = document.getElementById('globe-canvas');
+        const W = () => window.innerWidth;
+        const H = () => window.innerHeight;
+
+        const renderer = new THREE.WebGLRenderer({canvas, antialias: true, alpha: true});
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+        renderer.setSize(W(), H());
+
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(45, W() / H(), 0.1, 100);
+        camera.position.z = 3;
+
+        scene.add(new THREE.AmbientLight(0xffffff, 0.35));
+        const sun = new THREE.DirectionalLight(0xfff5e0, 1.6);
+        sun.position.set(5, 3, 5);
+        scene.add(sun);
+        const rim = new THREE.DirectionalLight(0x7fb3ff, 0.4);
+        rim.position.set(-4, -1, -4);
+        scene.add(rim);
+
+        const loader = new THREE.TextureLoader();
+        loader.crossOrigin = 'anonymous';
+
+        /* Завантажуємо текстури з кількох джерел для надійності.
+           useFallback прив'язана лише до earthTex — щоб помилки
+           bumpTex/specTex не затирали основну текстуру Землі. */
+        const EARTH_URLS = [
+            'https://cdn.jsdelivr.net/npm/three-globe/example/img/earth-blue-marble.jpg',
+            'https://unpkg.com/three-globe/example/img/earth-blue-marble.jpg',
+            'https://raw.githubusercontent.com/vasturiano/three-globe/master/example/img/earth-blue-marble.jpg',
+        ];
+
+        /* Placeholder 1x1 темний піксель — глобус буде темно-синім поки не
+           завантажиться текстура, замість зеленого артефакту THREE.Texture() */
+        function makePlaceholderTex(r, g, b) {
+            const c = document.createElement('canvas');
+            c.width = c.height = 1;
+            c.getContext('2d').fillStyle = `rgb(${r},${g},${b})`;
+            c.getContext('2d').fillRect(0, 0, 1, 1);
+            return new THREE.CanvasTexture(c);
+        }
+
+        let earthTex = makePlaceholderTex(10, 20, 40);
+
+        (function tryLoadEarth(idx) {
+            const img = new Image();
+            img.crossOrigin = 'anonymous';
+            img.onload = () => {
+                earthTex.image = img;
+                earthTex.needsUpdate = true;
+            };
+            img.onerror = () => {
+                if (idx + 1 < EARTH_URLS.length) tryLoadEarth(idx + 1);
+                else useFallback();
+            };
+            img.src = EARTH_URLS[idx];
+        })(0);
+
+        /* Для bump/spec/clouds — тихе завантаження, помилка не критична */
+        function loadOptional(url) {
+            const t = new THREE.Texture();
+            const img = new Image();
+            img.crossOrigin = 'anonymous';
+            img.onload = () => {
+                t.image = img;
+                t.needsUpdate = true;
+            };
+            img.src = url;
+            return t;
+        }
+
+        const bumpTex = loadOptional('https://cdn.jsdelivr.net/npm/three-globe/example/img/earth-topology.png');
+        const specTex = loadOptional('https://cdn.jsdelivr.net/npm/three-globe/example/img/earth-water.png');
+        const cloudsTex = loadOptional('https://raw.githubusercontent.com/mrdoob/three.js/master/examples/textures/planets/earth_clouds_1024.png');
+
+        const globe = new THREE.Mesh(
+            new THREE.SphereGeometry(1, 64, 64),
+            new THREE.MeshPhongMaterial({
+                map: earthTex, bumpMap: bumpTex, bumpScale: 0.05,
+                specularMap: specTex, specular: new THREE.Color(0x333333), shininess: 18
+            })
+        );
+        scene.add(globe);
+
+        const clouds = new THREE.Mesh(
+            new THREE.SphereGeometry(1.007, 64, 64),
+            new THREE.MeshPhongMaterial({map: cloudsTex, transparent: true, opacity: 0.4, depthWrite: false})
+        );
+        scene.add(clouds);
+
+        scene.add(new THREE.Mesh(
+            new THREE.SphereGeometry(1.025, 64, 64),
+            new THREE.ShaderMaterial({
+                vertexShader: `varying vec3 vN; void main(){ vN=normalize(normalMatrix*normal); gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.); }`,
+                fragmentShader: `varying vec3 vN; void main(){ float i=pow(.55-dot(vN,vec3(0,0,1.)),3.); gl_FragColor=vec4(.35,.65,1.,1.)*i*1.4; }`,
+                side: THREE.FrontSide, blending: THREE.AdditiveBlending, transparent: true, depthWrite: false
+            })
+        ));
+
+        const sp = new Float32Array(3000 * 3);
+        for (let i = 0; i < sp.length; i++) sp[i] = (Math.random() - .5) * 200;
+        const starGeo = new THREE.BufferGeometry();
+        starGeo.setAttribute('position', new THREE.BufferAttribute(sp, 3));
+        scene.add(new THREE.Points(starGeo, new THREE.PointsMaterial({color: 0xffffff, size: .18})));
+
+        function useFallback() {
+            const c = document.createElement('canvas');
+            c.width = c.height = 512;
+            const x = c.getContext('2d');
+            const g = x.createLinearGradient(0, 0, 512, 512);
+            g.addColorStop(0, '#1a4a7a');
+            g.addColorStop(.5, '#226622');
+            g.addColorStop(1, '#1a4a7a');
+            x.fillStyle = g;
+            x.fillRect(0, 0, 512, 512);
+            for (let i = 0; i < 40; i++) {
+                x.fillStyle = `rgba(34,${100 + Math.random() * 80 | 0},34,0.8)`;
+                x.beginPath();
+                x.ellipse(Math.random() * 512, Math.random() * 512, 20 + Math.random() * 60, 10 + Math.random() * 30, Math.random() * Math.PI, 0, Math.PI * 2);
+                x.fill();
+            }
+            globe.material.map = new THREE.CanvasTexture(c);
+            globe.material.needsUpdate = true;
+        }
+
+        let rotX = 0, rotY = 0, rotZ = 0, targetZoom = 3;
+        const minZ = 1.5, maxZ = 7;
+
+        /* 'none' | 'rotate' | 'zoom' */
+        let currentGesture = 'none';
+
+        /* ── Mouse / wheel fallback ── */
+        let isDrag = false, mPrevX = 0, mPrevY = 0;
+
+        canvas.addEventListener('mousedown', e => {
+            isDrag = true;
+            mPrevX = e.clientX;
+            mPrevY = e.clientY;
+        });
+        window.addEventListener('mouseup', () => isDrag = false);
+        window.addEventListener('mousemove', e => {
+            if (!isDrag) return;
+            rotY -= (e.clientX - mPrevX) * 0.005;
+            rotX = Math.max(-1.3, Math.min(1.3, rotX - (e.clientY - mPrevY) * 0.004));
+            mPrevX = e.clientX;
+            mPrevY = e.clientY;
+        });
+        canvas.addEventListener('wheel', e => {
+            e.preventDefault();
+            targetZoom = Math.max(minZ, Math.min(maxZ, targetZoom + e.deltaY * 0.005));
+        }, {passive: false});
+
+        window.addEventListener('resize', () => {
+            renderer.setSize(W(), H());
+            camera.aspect = W() / H();
+            camera.updateProjectionMatrix();
+        });
+
+        const clock = new THREE.Clock();
+        (function animate() {
+            requestAnimationFrame(animate);
+            if (!isDrag && currentGesture === 'none') rotY += 0.0015;
+            globe.rotation.y = rotY;
+            globe.rotation.x = rotX;
+            globe.rotation.z = rotZ;
+            clouds.rotation.y = rotY + clock.elapsedTime * .012;
+            clouds.rotation.x = rotX;
+            clouds.rotation.z = rotZ;
+            camera.position.z += (targetZoom - camera.position.z) * .1;
+            renderer.render(scene, camera);
+        })();
+
+        /* ── MediaPipe Hands ── */
+        const dot = document.getElementById('status-dot');
+        const stTxt = document.getElementById('status-text');
+        const badge = document.getElementById('gesture-badge');
+        const btn = document.getElementById('start-btn');
+        const video = document.getElementById('webcam');
+        const hcvs = document.getElementById('hand-canvas');
+        const hctx = hcvs.getContext('2d');
+
+        function setStatus(state, text) {
+            dot.className = state;
+            stTxt.textContent = text;
+        }
+
+        /* Palm = landmark 9 (middle finger MCP) */
+        function palmOf(lm) {
+            return {x: lm[9].x, y: lm[9].y};
+        }
+
+        function dist2D(a, b) {
+            const dx = a.x - b.x, dy = a.y - b.y;
+            return Math.sqrt(dx * dx + dy * dy);
+        }
+
+        /* Skeleton colors: first hand = cyan, second = orange */
+        const COLORS = ['rgba(100,220,255,0.8)', 'rgba(255,180,60,0.8)'];
+
+        function drawSkeleton(lm, sw, sh, colorIdx) {
+            const conn = [[0, 1], [1, 2], [2, 3], [3, 4], [0, 5], [5, 6], [6, 7], [7, 8], [5, 9], [9, 10], [10, 11], [11, 12],
+                [9, 13], [13, 14], [14, 15], [15, 16], [13, 17], [17, 18], [18, 19], [19, 20], [0, 17]];
+            const col = COLORS[colorIdx] || COLORS[0];
+            hctx.strokeStyle = col;
+            hctx.lineWidth = 1.5;
+            for (const [a, b] of conn) {
+                hctx.beginPath();
+                hctx.moveTo(lm[a].x * sw, lm[a].y * sh);
+                hctx.lineTo(lm[b].x * sw, lm[b].y * sh);
+                hctx.stroke();
+            }
+            for (let i = 0; i < lm.length; i++) {
+                hctx.beginPath();
+                hctx.arc(lm[i].x * sw, lm[i].y * sh, i === 0 ? 5 : 3, 0, Math.PI * 2);
+                hctx.fillStyle = i === 0 ? '#fff' : col;
+                hctx.fill();
+            }
+        }
+
+        /* State for one-hand rotation */
+        let prevPalmX = null, prevPalmY = null;
+        /* State for two-hand zoom + roll */
+        let prevPinchDist = null;
+        let prevPinchAngle = null;
+
+        let handsModel = null, camRunning = false, noHandFrames = 0;
+
+        btn.addEventListener('click', async () => {
+            if (camRunning) return;
+            btn.disabled = true;
+            btn.textContent = 'Завантаження...';
+            setStatus('detecting', 'Завантажуємо MediaPipe Hands...');
+            try {
+                await loadMediaPipe();
+            } catch (e) {
+                setStatus('', 'Помилка завантаження');
+                btn.disabled = false;
+                btn.textContent = 'Спробувати знову';
+            }
+        });
+
+        function loadMediaPipe() {
+            return new Promise((resolve, reject) => {
+                if (window.Hands) {
+                    initHands();
+                    resolve();
+                    return;
+                }
+                const s1 = document.createElement('script');
+                s1.src = 'https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js';
+                s1.crossOrigin = 'anonymous';
+                s1.onload = () => {
+                    const s2 = document.createElement('script');
+                    s2.src = 'https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js';
+                    s2.crossOrigin = 'anonymous';
+                    s2.onload = () => {
+                        initHands();
+                        resolve();
+                    };
+                    s2.onerror = reject;
+                    document.head.appendChild(s2);
+                };
+                s1.onerror = reject;
+                document.head.appendChild(s1);
+            });
+        }
+
+        function initHands() {
+            handsModel = new Hands({locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}`});
+            handsModel.setOptions({
+                maxNumHands: 2,          /* <-- відстежуємо обидві руки */
+                modelComplexity: 1,
+                minDetectionConfidence: 0.7,
+                minTrackingConfidence: 0.6
+            });
+            handsModel.onResults(onResults);
+
+            navigator.mediaDevices.getUserMedia({video: {width: 320, height: 240, facingMode: 'user'}, audio: false})
+                .then(stream => {
+                    video.srcObject = stream;
+                    video.play();
+                    camRunning = true;
+                    btn.style.display = 'none';
+                    setStatus('detecting', 'Камера увімкнена, шукаємо руки...');
+                    processLoop();
+                })
+                .catch(() => {
+                    setStatus('', 'Немає доступу до камери');
+                    btn.disabled = false;
+                    btn.textContent = 'Спробувати знову';
+                });
+        }
+
+        async function processLoop() {
+            if (!camRunning) return;
+            if (video.readyState >= 2) {
+                hcvs.width = video.videoWidth || 320;
+                hcvs.height = video.videoHeight || 240;
+                await handsModel.send({image: video});
+            }
+            requestAnimationFrame(processLoop);
+        }
+
+        function onResults(results) {
+            hctx.clearRect(0, 0, hcvs.width, hcvs.height);
+
+            const all = results.multiHandLandmarks;
+
+            if (!all || all.length === 0) {
+                noHandFrames++;
+                if (noHandFrames > 10) {
+                    currentGesture = 'none';
+                    prevPalmX = prevPalmY = null;
+                    prevPinchDist = null;
+                    prevPinchAngle = null;
+                    badge.textContent = '— немає руки —';
+                    if (noHandFrames > 30) setStatus('detecting', 'Камера увімкнена, шукаємо руки...');
+                }
+                return;
+            }
+
+            noHandFrames = 0;
+            setStatus('active', all.length === 2 ? 'Дві руки' : 'Одна рука');
+
+            /* draw all skeletons */
+            for (let i = 0; i < all.length; i++) {
+                drawSkeleton(all[i], hcvs.width, hcvs.height, i);
+            }
+
+            if (all.length === 2) {
+                currentGesture = 'two';
+                prevPalmX = prevPalmY = null;
+
+                const p0 = palmOf(all[0]);
+                const p1 = palmOf(all[1]);
+                const sw = hcvs.width, sh = hcvs.height;
+
+                /* вектор між долонями */
+                const vx = p1.x - p0.x;
+                const vy = p1.y - p0.y;
+                const d = Math.sqrt(vx * vx + vy * vy);
+                const angle = Math.atan2(vy, vx);   /* кут вектора в площині XY */
+
+                /* лінія між долонями */
+                hctx.beginPath();
+                hctx.moveTo(p0.x * sw, p0.y * sh);
+                hctx.lineTo(p1.x * sw, p1.y * sh);
+                hctx.strokeStyle = 'rgba(255,255,255,0.35)';
+                hctx.setLineDash([4, 4]);
+                hctx.lineWidth = 1;
+                hctx.stroke();
+                hctx.setLineDash([]);
+
+                if (prevPinchDist !== null) {
+                    const deltaDist = d - prevPinchDist;
+                    const deltaAngle = angle - prevPinchAngle;
+                    /* нормалізуємо стрибок кута через ±π */
+                    const dA = deltaAngle > Math.PI ? deltaAngle - 2 * Math.PI :
+                        deltaAngle < -Math.PI ? deltaAngle + 2 * Math.PI : deltaAngle;
+
+                    /* якщо зміна відстані суттєвіша — zoom, інакше — roll */
+                    const distDominant = Math.abs(deltaDist) > Math.abs(dA) * 0.08;
+
+                    if (distDominant) {
+                        /* долоні розходяться (delta > 0) → zoom in */
+                        targetZoom = Math.max(minZ, Math.min(maxZ, targetZoom - deltaDist * 8));
+                        badge.textContent = deltaDist > 0.002 ? '🤲 розведення → zoom in' :
+                            deltaDist < -0.002 ? '🤲 зведення → zoom out' : '🤲 зум';
+                    } else {
+                        /* поворот пари рук → крен глобуса навколо осі Z */
+                        rotZ += dA * 2;
+                        badge.textContent = dA > 0.002 ? '🔄 поворот → крен ↻' :
+                            dA < -0.002 ? '🔄 поворот → крен ↺' : '🔄 крен';
+                    }
+                } else {
+                    badge.textContent = '🤲 дві руки';
+                }
+                prevPinchDist = d;
+                prevPinchAngle = angle;
+
+            } else {
+                /* ── ONE HAND → ROTATE ── */
+                currentGesture = 'rotate';
+                prevPinchDist = null;
+                prevPinchAngle = null;
+
+                const p = palmOf(all[0]);
+
+                if (prevPalmX !== null) {
+                    const dx = p.x - prevPalmX;
+                    const dy = p.y - prevPalmY;
+                    rotY -= dx * 4;
+                    rotX = Math.max(-1.3, Math.min(1.3, rotX - dy * 3));
+                }
+                prevPalmX = p.x;
+                prevPalmY = p.y;
+                badge.textContent = '✋ обертання';
+            }
+        }
+    })();
+</script>
+</body>
+</html>
